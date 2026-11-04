@@ -3,10 +3,11 @@
 Quick test for cross-user access
 """
 
+import os
 import requests
 
-BASE_URL = "http://localhost:8001"
-TEST_TOKEN = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiI4NjE1MzE5MjFhIiwiZXhwIjoxNzUyMDg3MTkxfQ.1H-BeneZTpy080le8cq2LC7JpSGRwBoyMJFcz1R9JMk"
+BASE_URL = os.getenv("TRAVELTIME_API_URL", "http://localhost:8000")
+TEST_TOKEN = os.environ["TRAVELTIME_TEST_TOKEN"]
 
 def test_cross_user_access():
     """Test accessing another user's profile (should fail)"""

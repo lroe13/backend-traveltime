@@ -6,6 +6,7 @@ This script tests the performance improvements of the new route management syste
 with lazy loading and spatial indexing.
 """
 
+import os
 import time
 import random
 import requests
@@ -13,8 +14,8 @@ import json
 from datetime import datetime
 
 # Test configuration
-BASE_URL = "http://localhost:8000"
-TEST_TOKEN = "your_test_token_here"  # Replace with valid JWT
+BASE_URL = os.getenv("TRAVELTIME_API_URL", "http://localhost:8000")
+TEST_TOKEN = os.environ["TRAVELTIME_TEST_TOKEN"]
 
 # Test coordinates around Berlin
 TEST_COORDINATES = [

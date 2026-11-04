@@ -3,15 +3,16 @@
 Test the analytics API endpoints.
 """
 
+import os
 import requests
 import json
 import time
 import sys
 from datetime import datetime
 
-BASE_URL = "http://localhost:8000"
-TEST_TOKEN = "test_token_123"  # Update with valid token
-TEST_USER_ID = "12345"
+BASE_URL = os.getenv("TRAVELTIME_API_URL", "http://localhost:8000")
+TEST_TOKEN = os.environ["TRAVELTIME_TEST_TOKEN"]
+TEST_USER_ID = os.environ["TRAVELTIME_TEST_USER_ID"]
 
 def make_request(method, endpoint, data=None, params=None):
     """Make HTTP request with auth header."""

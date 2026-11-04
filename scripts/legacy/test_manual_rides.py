@@ -4,15 +4,16 @@ Test script for manual ride logging API endpoints.
 Tests the new /rides/manual endpoints for creating, reading, updating, and deleting manual rides.
 """
 
+import os
 import requests
 import json
 import time
 from datetime import datetime
 
 # Configuration
-BASE_URL = "http://localhost:8001"
-TEST_EMAIL = "test@example.com"
-TEST_PASSWORD = "password123"
+BASE_URL = os.getenv("TRAVELTIME_API_URL", "http://localhost:8000")
+TEST_EMAIL = os.environ["TRAVELTIME_TEST_EMAIL"]
+TEST_PASSWORD = os.environ["TRAVELTIME_TEST_PASSWORD"]
 
 def print_test_result(test_name, success, details=""):
     """Print formatted test results."""

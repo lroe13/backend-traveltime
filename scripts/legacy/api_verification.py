@@ -4,10 +4,11 @@ API Verification Script
 Quick test to verify all major API endpoints are working
 """
 
+import os
 import requests
 import json
 
-BASE_URL = "http://localhost:8001"
+BASE_URL = os.getenv("TRAVELTIME_API_URL", "http://localhost:8000")
 
 def test_public_endpoints():
     """Test public endpoints"""
@@ -118,10 +119,6 @@ def main():
     
     print("\n" + "=" * 50)
     print("✅ API Verification Complete!")
-    print("\n📋 Current Working Test Credentials:")
-    print(f"   Token: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiI1MTE3Njg0MzdhIiwiZXhwIjoxNzUyMDkxODc3fQ.aawVq31NXZ1ucHjxTiSHCamM8zPXpgIFiH2gYhT1sL4")
-    print(f"   User ID: 511768437")
-    print(f"   Email: test2@example.com")
     print("\n🔗 Access API Documentation: http://localhost:8001/docs")
 
 if __name__ == "__main__":

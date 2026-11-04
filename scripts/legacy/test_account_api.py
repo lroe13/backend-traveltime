@@ -5,6 +5,7 @@ Tests the enhanced account management endpoints including profile management,
 picture uploads, achievements, and preferences.
 """
 
+import os
 import requests
 import json
 import io
@@ -13,9 +14,9 @@ from PIL import Image
 from datetime import datetime
 
 # Configuration
-BASE_URL = "http://localhost:8001"
-TEST_TOKEN = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiI1MTE3Njg0MzdhIiwiZXhwIjoxNzUyMDkxODc3fQ.aawVq31NXZ1ucHjxTiSHCamM8zPXpgIFiH2gYhT1sL4"  # Valid test token
-TEST_USER_ID = "511768437"  # Valid test user ID
+BASE_URL = os.getenv("TRAVELTIME_API_URL", "http://localhost:8000")
+TEST_TOKEN = os.environ["TRAVELTIME_TEST_TOKEN"]
+TEST_USER_ID = os.environ["TRAVELTIME_TEST_USER_ID"]
 
 def make_request(method, endpoint, data=None, files=None, params=None):
     """Make HTTP request with authentication"""

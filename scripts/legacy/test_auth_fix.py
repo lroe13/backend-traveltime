@@ -3,11 +3,12 @@
 Quick test script to verify the authentication fix
 """
 
+import os
 import requests
 import json
 
 # Configuration
-BASE_URL = "http://localhost:8000"
+BASE_URL = os.getenv("TRAVELTIME_API_URL", "http://localhost:8000")
 
 def test_authentication():
     """Test authentication and profile access"""
@@ -15,8 +16,8 @@ def test_authentication():
     
     # Test login first
     login_data = {
-        "username": "test@example.com",  # Replace with a valid test user
-        "password": "testpassword"        # Replace with valid password
+        "email": os.environ["TRAVELTIME_TEST_EMAIL"],
+        "password": os.environ["TRAVELTIME_TEST_PASSWORD"],
     }
     
     try:
