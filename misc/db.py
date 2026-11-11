@@ -1,42 +1,35 @@
-import os
+from pathlib import Path
+
 from sqlalchemy import create_engine
 from sqlmodel import SQLModel, Session
-from misc import config, logging
+
+from misc import config, models  # Import models to register the tables.
 
 engine = None
 
+
 def init_database():
     global engine
-    
-    if engine:
-        logging.log("DB already up", "info")
+
+    if engine is not None:
         return
 
-    try:
-        cfg = config.config
-        debug = cfg['app']['debug']
-        db_name = cfg['app']['nameDB']
+    settings = config.config["app"]
+    suffix = "_debug" if settings["debug"] else ""
+    directory = Path("db")
+    directory.mkdir(exist_ok=True)
+    filename = directory / f"{settings['nameDB']}{suffix}.db"
+    database = create_engine(f"sqlite:///{filename}", hide_parameters=True)
+    SQLModel.metadata.create_all(database)
+    engine = database
 
-        if not os.path.exists("./db"):
-            os.makedirs("./db")
-
-        filename = f"{db_name}{'_debug' if debug else ''}.db"
-        db_url = f"sqlite:///./db/{filename}"
-
-        engine = create_engine(db_url)
-        SQLModel.metadata.create_all(engine)
-
-        mode = "Debug" if debug else "Prod"
-        logging.log(f"{mode} DB ready: {db_url}", "info")
-
-    except Exception as e:
-        logging.log(f"DB init failed: {e}", "critical")
-        raise
 
 def get_session():
-    if not engine:
-        logging.log("DB engine not ready", "error")
-        raise RuntimeError("DB not initialized")
-    
+    if engine is None:
+        raise RuntimeError("Database has not been initialized")
     return Session(engine)
 
+
+def session_dependency():
+    with get_session() as session:
+        yield session

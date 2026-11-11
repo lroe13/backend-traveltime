@@ -2,12 +2,11 @@ from math import log10
 from fastapi import APIRouter, Depends, HTTPException
 from sqlmodel import Session, select
 from misc import db, models
-from levels.calcXP import calcXP
 
 app = APIRouter(tags=["levels"])
 
 @app.get("/xp/{userID}")
-def get_xp(userID: int, session: Session = Depends(db.get_session)):
+def get_xp(userID: int, session: Session = Depends(db.session_dependency)):
     try:
         user = session.exec(select(models.User).where(models.User.id == userID)).first()
         if not user:
@@ -19,7 +18,7 @@ def get_xp(userID: int, session: Session = Depends(db.get_session)):
         raise HTTPException(status_code=500, detail=f"Error: {str(e)}")
 
 @app.get("/level/{userID}")
-def get_level(userID: int, session: Session = Depends(db.get_session)):
+def get_level(userID: int, session: Session = Depends(db.session_dependency)):
     try:
         xp_data = get_xp(userID, session)
         if xp_data["xp"] == 0:
