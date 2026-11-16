@@ -1,414 +1,185 @@
-# All Functions
-from datetime import datetime
-import json
-from random import randrange
-from fastapi import Depends, HTTPException, status
-from fastapi.encoders import jsonable_encoder
-from sqlalchemy import select, update
-from sqlmodel import Session
-from misc import config, db, schemas, logging, models, email
+from datetime import datetime, timedelta
+from hashlib import sha256
+import secrets
+
+from fastapi import HTTPException, status
 import pyotp
-######
-# Auth Functions 
+from sqlalchemy import or_, update
+from sqlalchemy.exc import IntegrityError
+from sqlmodel import Session, select
+
+from misc import email, logging, models, schemas
+
 from .accountManagment import (
-    check_verify_token, create_verify_token, hash_password, verify_password, 
-    create_access_token, decode_access_token, 
-    is_token_valid, get_current_user, 
     blacklist_token,
+    check_verify_token,
+    create_access_token,
+    create_verify_token,
+    decode_access_token,
+    hash_password,
+    verify_password,
+    verify_tokens,
 )
-from .mfaHandling import (
-    create_mfa_token, check_mfa_token, 
-    create_temp_token, check_temp_token,
-)
-######
+from .mfaHandling import check_temp_token, create_temp_token
 
 
-jsonConfig = config.config
-DEBUG = jsonConfig['app']['debug']
-BASE_URL = jsonConfig['app']['baseURL']
-DB_NAME = jsonConfig['app']['nameDB']
+def issue_access_token(user_id: int) -> dict:
+    return {"access_token": create_access_token({"sub": f"{user_id}a"}), "userID": user_id}
 
-# ======================
-# Helper Functions
-# ======================
 
-def get_db_user(user_id: int, session: Session) -> models.User:
-    """Retrieve user from database with error handling"""
-    user = session.exec(select(models.User).where(models.User.id == user_id)).first() # type: ignore
+def register(user: schemas.UserCreate, session: Session):
+    existing_user = session.exec(
+        select(models.User).where(
+            or_(models.User.email == user.email, models.User.username == user.username)
+        )
+    ).first()
+    if existing_user:
+        detail = "Email already registered" if existing_user.email == user.email else "Username already taken"
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=detail)
+
+    new_user = models.User(
+        id=100_000_000 + secrets.randbelow(900_000_000),
+        email=user.email,
+        hashed_password=hash_password(user.password),
+        name=user.name,
+        username=user.username,
+        phonenumber=user.phonenumber,
+        address=user.address,
+    )
+    while session.get(models.User, new_user.id) is not None:
+        new_user.id = 100_000_000 + secrets.randbelow(900_000_000)
+    session.add(new_user)
+    try:
+        session.commit()
+    except IntegrityError:
+        session.rollback()
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Account already exists")
+
+    if email.email_enabled:
+        email.send_verify_email(new_user.email, create_verify_token(new_user.email))
+    return issue_access_token(new_user.id)
+
+
+def login(credentials: schemas.UserLogin, session: Session):
+    user = session.exec(select(models.User).where(models.User.email == credentials.email)).first()
+    if not user or not user.is_active or not verify_password(credentials.password, user.hashed_password):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials")
+
+    if user.mfa:
+        temp_token = create_temp_token({"sub": f"{user.id}a"})
+        return {"temp_token": temp_token, "mfa_required": True, "userID": user.id}
+    return issue_access_token(user.id)
+
+
+def logout(token: str):
+    payload = decode_access_token(token)
+    if not payload:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token")
+    blacklist_token(token, payload)
+    return {"message": "Successfully logged out"}
+
+
+def initiate_password_reset(email_address: str, session: Session):
+    response = {"message": "If the email exists, reset instructions have been sent"}
+    if not email.email_enabled:
+        return response
+
+    user = session.exec(select(models.User).where(models.User.email == email_address)).first()
+    if user:
+        reset_token = secrets.token_urlsafe(32)
+        session.add(models.PasswordResetToken(
+            user_id=user.id,
+            token=sha256(reset_token.encode()).hexdigest(),
+            expires_at=datetime.utcnow() + timedelta(minutes=30),
+        ))
+        session.commit()
+        email.send_password_reset_email(user.email, reset_token)
+    return response
+
+
+def confirm_password_reset(reset_data: schemas.PasswordReset, session: Session):
+    user = session.exec(select(models.User).where(models.User.email == reset_data.email)).first()
     if not user:
-        logging.log(f"User {user_id} not found", "warning")
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid or expired reset token")
+
+    result = session.execute(
+        update(models.PasswordResetToken)
+        .where(
+            models.PasswordResetToken.user_id == user.id,
+            models.PasswordResetToken.token == sha256(reset_data.token.encode()).hexdigest(),
+            models.PasswordResetToken.used.is_(False),
+            models.PasswordResetToken.expires_at > datetime.utcnow(),
+        )
+        .values(used=True)
+    )
+    if not result.rowcount:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid or expired reset token")
+
+    user.hashed_password = hash_password(reset_data.password)
+    session.commit()
+    return {"message": "Password has been reset successfully"}
+
+
+def verify_email(token: str, session: Session):
+    verification = check_verify_token(token)
+    if not verification["valid"]:
+        return verification
+
+    user = session.exec(select(models.User).where(models.User.email == verification["userid"])).first()
+    if not user:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
-    return user
+
+    user.email_verified = True
+    user.email_verified_at = datetime.utcnow()
+    session.commit()
+    verify_tokens.pop(token, None)
+    return {"message": "Email successfully verified"}
 
 
-# ======================
-# Account Management Functions
-# ======================
+def request_email_verification(email_address: str, session: Session):
+    response = {"message": "If verification is needed, an email has been sent"}
+    if not email.email_enabled:
+        return response
 
-async def register(
-    user: schemas.UserCreate,
-    session: Session = Depends(db.get_session)
-):
-    """Register a new user in the system"""
-    try:
-        # Check for existing user
-        existing_user = session.exec(select(models.User).where(models.User.email == user.email)).first() # type: ignore
-        if existing_user:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Email already registered"
-            )
+    user = session.exec(select(models.User).where(models.User.email == email_address)).first()
+    if user and not user.email_verified:
+        email.send_verify_email(user.email, create_verify_token(user.email))
+    return response
 
-        # Generate unique user ID
-        user_id = randrange(100000000, 999999999)
-        while session.exec(select(models.User).where(models.User.id == user_id)).first(): # type: ignore
-            user_id = randrange(100000000, 999999999)
 
-        # Create new user object
-        new_user = models.User(
-            id=user_id,
-            email=user.email,
-            hashed_password=hash_password(user.password),
-            email_verified=False,
-            name=user.name,
-            phonenumber=user.phonenumber,
-            address=user.address,
-        )
+def enable_2fa(current_user: dict, session: Session):
+    subject = current_user.get("sub", "").removesuffix("a")
+    user = session.get(models.User, int(subject)) if subject.isdecimal() else None
+    if not user:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+    if user.mfa:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Two-factor authentication is already enabled")
 
-        # Database operations
-        session.add(new_user)
+    user.mfa_secret = pyotp.random_base32()
+    session.commit()
+    return {"provisioning_uri": pyotp.TOTP(user.mfa_secret).provisioning_uri(
+        name=user.email, issuer_name="TravelTime"
+    )}
+
+
+def verify_2fa(verification: schemas.MFAVerification, token: str, session: Session):
+    challenge = check_temp_token(token)
+    payload = challenge or decode_access_token(token)
+    if not payload or payload.get("sub") != f"{verification.user_id}a":
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid two-factor authorization")
+
+    user = session.get(models.User, verification.user_id)
+    if not user or not user.is_active or not user.mfa_secret or user.mfa != bool(challenge):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Two-factor verification is unavailable")
+
+    if not pyotp.TOTP(user.mfa_secret).verify(verification.mfa_code):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid two-factor code")
+
+    if challenge:
+        if not blacklist_token(token, payload):
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Two-factor challenge already used")
+    else:
+        user.mfa = True
         session.commit()
-        
-        # Generate tokens
-        access_token = create_access_token({"sub": str(new_user.id) + str("a")})
-        verification_token = create_verify_token(new_user.email)
-
-        # Send verification email
-        if not DEBUG:
-            email.send_verify_email(new_user.email, verification_token)
-        else:
-            logging.log(f"Verification URL: {BASE_URL}/verify-email/{verification_token}", "debug")
-
-        return {
-            "access_token": access_token,
-            "token_type": "bearer",
-            "userID": user_id
-        }
-
-    except Exception as e:
-        session.rollback()
-        logging.log(f"Registration error: {str(e)}", "error")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Registration failed"
-        )
-    
-async def login(
-    credentials: schemas.UserLogin,
-    session: Session = Depends(db.get_session)
-):
-    """Authenticate user and return access token"""
-    try:
-        user = session.exec(select(models.User)
-                          .where(models.User.email == credentials.email)).first() # type: ignore
-        if not user or not verify_password(credentials.password, user[0].hashed_password):
-            logging.log(f"Failed login attempt for {credentials.email}", "warning")
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Invalid credentials"
-            )
-
-        if user[0].mfa:
-            temp_token = create_temp_token({"sub": str(user[0].id) + "a"})
-            return {"temp_token": temp_token, "mfa_required": True}
-        access_token = create_access_token({"sub": str(user[0].id) + "a"})
-        loginresponse = {
-            "access_token": access_token,
-            "token_type": "bearer",
-            "userID": user[0].id
-        }
-        return loginresponse
-
-    except Exception as e:
-        logging.log(f"Login error: {str(e)}", "error")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Authentication failed"
-        )
-    
-async def logout(token: str = Depends(schemas.oauth2_scheme)):
-    """Invalidate user's access token"""
-    try:
-        # Verify token first
-        if not is_token_valid(token):
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Invalid token"
-            )
-        
-        # Get user info from token for logging purposes
-        user_info = decode_access_token(token)
-        
-        # Blacklist the token
-        blacklist_token(token)
-        
-        logging.log(f"User {user_info.get('sub', 'unknown')} logged out successfully", "info") # type: ignore
-        return {"message": "Successfully logged out"}
-
-    except Exception as e:
-        logging.log(f"Logout error: {str(e)}", "error")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Logout failed"
-        )
-
-async def initiate_password_reset(
-    email: str,
-    session: Session = Depends(db.get_session)
-):
-    """Initiate password reset process"""
-    try:
-        user = session.exec(select(models.User).where(models.User.email == email)).first() # type: ignore
-        if not user:
-            # Still return success to prevent email enumeration
-            return {"message": "If the email exists, reset instructions have been sent"}
-        
-        reset_token = create_verify_token(email)
-        reset_url = f"{BASE_URL}/reset-password/{reset_token}"
-
-        # Store reset token in database
-        expiry = datetime.utcnow() + datetime.timedelta(hours=24) # type: ignore
-        reset_record = models.PasswordResetToken(
-            email=email, # type: ignore
-            token=reset_token,
-            expires_at=expiry
-        )
-        session.add(reset_record)
-        session.commit()
-
-        if not DEBUG:
-            # Send actual email
-            email.send_password_reset_email(user.id, reset_token, email)
-        else:
-            # Log URL for debugging
-            logging.log(f"Password reset URL: {reset_url}", "debug")
-            
-        return {"message": "Password reset instructions sent"}
-
-    except Exception as e:
-        session.rollback()
-        logging.log(f"Password reset initiation error: {str(e)}", "error")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to initiate password reset"
-        )
-
-async def confirm_password_reset(
-    reset_data: schemas.PasswordReset,
-    session: Session = Depends(db.get_session)
-):
-    """Finalize password reset with new password"""
-    try:
-        # Verify token
-        token_record = session.exec(
-            select(models.PasswordResetToken)
-            .where(
-                models.PasswordResetToken.token == reset_data.token, # type: ignore
-                models.PasswordResetToken.used == False, # type: ignore
-                models.PasswordResetToken.expires_at > datetime.utcnow() # type: ignore
-            )
-        ).first() # type: ignore
-        
-        if not token_record:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Invalid or expired reset token"
-            )
-        
-        # Get user and update password
-        user = session.exec(
-            select(models.User)
-            .where(models.User.email == token_record.email) # type: ignore
-        ).first() # type: ignore
-        
-        if not user:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="User not found"
-            )
-        
-        # Update password
-        user.hashed_password = hash_password(reset_data.new_password) # type: ignore
-        
-        # Mark token as used
-        token_record.used = True
-        
-        session.commit()
-        
-        # Log the event
-        logging.log(f"Password reset completed for {user.email}", "info")
-        
-        return {"message": "Password has been reset successfully"}
-        
-    except HTTPException:
-        raise
-    except Exception as e:
-        session.rollback()
-        logging.log(f"Password reset confirmation error: {str(e)}", "error")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to reset password"
-        )
-    
-async def verify_email(
-    token: str,
-    session: Session = Depends(db.get_session)
-):
-    """Verify user's email address"""
-    try:
-        jsonTokenResponse = check_verify_token(token)
-        if not jsonTokenResponse["valid"]:
-            return jsonable_encoder(jsonTokenResponse)
-        
-        user = session.exec(select(models.User).where(models.User.email == jsonTokenResponse['userid'])).first() # type: ignore
-
-        if not user:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="User not found"
-            )
-
-        email = session.exec(select(str(models.User.email))  # type: ignore
-                            .where(models.User.email == jsonTokenResponse['userid'])).first()
-        
-        if not email:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Invalid verification token"
-            )
-
-
-
-        session.exec(update(models.User)
-                    .where(models.User.email == str(email)) # type: ignore
-                    .values(email_verified=True))
-        session.commit()
-        
-        logging.log(f"Email verified for user {user}", "info")
-        return {"message": "Email successfully verified"}
-
-    except Exception as e:
-        session.rollback()
-        logging.log(f"Email verification error: {str(e)}", "error")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Email verification failed"
-        )
-
-async def request_email_verification(
-    email: str,
-    session: Session = Depends(db.get_session)
-):
-    """Request email verification for the current user"""
-    try:
-        current_user = session.exec(select(models.User).where(models.User.email == email)).first() # type: ignore
-        if not current_user:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="User not found"
-            )
-        # Check if email is already verified
-        if current_user.email_verified:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Email already verified"
-            )
-
-        verification_token = create_verify_token(current_user.email)
-        verification_url = f"{BASE_URL}/verify-email/{verification_token}"
-
-        if not DEBUG:
-            email.send_verify_email(current_user.email, verification_token)
-        else:
-            logging.log(f"Verification URL: {verification_url}", "debug")
-
-        return {"message": "Verification email sent"}
-
-    except Exception as e:
-        logging.log(f"Email verification request error: {str(e)}", "error")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to send verification email"
-        )
-    
-async def check_token(token: str, session: Session = Depends(db.get_session)):
-    """Check if the token is valid"""
-    try:
-        if not is_token_valid(token):
-            return False
-        
-        decoded_token = decode_access_token(token)
-        return True
-
-    except Exception as e:
-        logging.log(f"Token check error: {str(e)}", "error")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Token check failed"
-        )
-
-async def enable_2fa(
-    current_user: models.User = Depends(get_current_user),
-    session: Session = Depends(db.get_session)
-):
-    """Enable two-factor authentication for user"""
-    try:
-        #TODO: add auth
-        # Generate MFA secret
-        mfa_secret = pyotp.random_base32()
-        session.exec(update(models.User)
-                    .where(models.User.id == current_user.id) # type: ignore
-                    .values(mfa_secret=mfa_secret))
-        session.commit()
-        
-        # Generate provisioning URI for authenticator apps
-        provisioning_uri = pyotp.totp.TOTP(mfa_secret).provisioning_uri(
-            name=current_user.email,
-            issuer_name=jsonConfig['app']['name']
-        )
-        
-        return {"provisioning_uri": provisioning_uri}
-
-    except Exception as e:
-        session.rollback()
-        logging.log(f"2FA enable error: {str(e)}", "error")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to enable 2FA"
-        )
-
-async def revoke_tokens(
-    current_user: models.User = Depends(get_current_user),
-    session: Session = Depends(db.get_session)
-):
-    """Revoke all tokens for the current user"""
-    try:
-        # Create a token revocation entry in the database
-        revocation = models.TokenRevocation( # type: ignore
-            user_id=current_user.id, # type: ignore
-            revocation_time=datetime.utcnow() # type: ignore
-        )
-        
-        session.add(revocation)
-        session.commit()
-        
-        logging.log(f"All tokens revoked for user {current_user.email}", "info")
-        return {"message": "All tokens have been revoked. Please log in again."}
-    
-    except Exception as e:
-        session.rollback()
-        logging.log(f"Token revocation error: {str(e)}", "error")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to revoke tokens"
-        )
+        blacklist_token(token, payload)
+    return issue_access_token(user.id)
