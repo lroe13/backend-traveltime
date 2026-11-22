@@ -110,3 +110,8 @@ class ManualRide(SQLModel, table=True):
     notes: Optional[str] = None
     manual_entry: bool = True
     created_at: datetime = Field(default_factory=datetime.utcnow)
+
+
+class ActiveTravel(SQLModel, table=True):
+    user_id: int = Field(primary_key=True, foreign_key="user.id")
+    travel_id: int = Field(foreign_key="travelhistory.id")

@@ -13,8 +13,13 @@ from typing import List, Dict, Tuple, Optional, Union, Any
 import threading
 import hashlib
 import statistics
-import numpy as np
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+from sqlalchemy import text
+from sqlmodel import Session
+
+from levels.calcXP import award_ride
+from misc.db import get_session
+from misc.models import ActiveTravel, TravelHistory, User
 import pickle
 import sqlite3
 
@@ -743,224 +748,116 @@ def is_user_on_any_nearby_route(user_lat, user_lon, routes_lines=None):
         print(f"Error checking if user is on route: {e}")
         return False
 
+TRACKING_TIMEOUT = timedelta(minutes=15)
+MIN_RIDE_SECONDS = 120
+
+
+def complete_ride(session: Session, active: ActiveTravel, ride: TravelHistory) -> int:
+    """Clear the active session and settle its recorded ride in the same transaction."""
+    session.delete(active)
+    if ride.duration < MIN_RIDE_SECONDS:
+        session.delete(ride)
+        return 0
+
+    points = int(ride.duration // 60)
+    award_ride(active.user_id, points, session, earn_points=True)
+    return points
+
+
+def stop_tracking(user_id: int) -> int:
+    with get_session() as session:
+        session.execute(text("BEGIN IMMEDIATE"))
+        active = session.get(ActiveTravel, user_id)
+        if active is None:
+            return 0
+        ride = session.get(TravelHistory, active.travel_id)
+        points = complete_ride(session, active, ride)
+        session.commit()
+        return points
+
+
 def gpsinput(user_id, lat, lon, timestamp=None):
-    """
-    Enhanced GPS input processing that tracks travel sessions and calculates duration.
-    
-    This function determines if a user is on public transportation by checking their
-    GPS coordinates against known transit routes, and manages travel sessions with
-    proper state tracking.
-    
-    Args:
-        user_id: User identifier (string or int)
-        lat: Latitude coordinate (-90 to 90)
-        lon: Longitude coordinate (-180 to 180)
-        timestamp: Optional ISO timestamp string or datetime object
-    
-    Returns:
-        dict: Travel session information containing:
-            - on_transport: Boolean indicating if user is on public transport
-            - session_type: "new", "continuing", "ended", "invalid", or "none"
-            - duration: Duration in seconds of current/completed session
-            - distance: Distance traveled in kilometers
-            - transport_type: Detected transport type ("bus", "train", "tram", etc.)
-            - travel_id: Database ID of the travel session
-    """
-    from misc.db import get_session
-    from misc.models import TravelHistory, User
-    from sqlmodel import select
-    from datetime import datetime, timedelta
-    import time
-    
-    # Input validation
-    try:
-        user_id_int = int(user_id)
-    except (ValueError, TypeError):
-        raise ValueError(f"Invalid user_id: {user_id}. Must be convertible to integer.")
-    
-    if not (-90 <= lat <= 90):
-        raise ValueError(f"Invalid latitude: {lat}. Must be between -90 and 90.")
-    
-    if not (-180 <= lon <= 180):
-        raise ValueError(f"Invalid longitude: {lon}. Must be between -180 and 180.")
-    
-    # Handle timestamp conversion
-    if timestamp is None:
-        timestamp = datetime.utcnow()
-    elif isinstance(timestamp, str):
+    """Apply a GPS observation and finalize a ride at most once."""
+    observed_at = datetime.now(timezone.utc)
+    if timestamp is not None:
         try:
-            # Handle various ISO format variations
-            timestamp = timestamp.replace('Z', '+00:00')
-            timestamp = datetime.fromisoformat(timestamp)
-        except ValueError as e:
-            print(f"Warning: Invalid timestamp format '{timestamp}', using current time. Error: {e}")
-            timestamp = datetime.utcnow()
-    elif not isinstance(timestamp, datetime):
-        print(f"Warning: Unexpected timestamp type {type(timestamp)}, using current time.")
-        timestamp = datetime.utcnow()
-    
-    # Check if user is on any transportation route
-    try:
-        is_on_route = is_user_on_any_nearby_route(lat, lon)
-    except Exception as e:
-        print(f"Error checking route proximity: {e}")
-        is_on_route = False
-    
-    try:
-        with get_session() as session:
-            # Verify user exists
-            user_statement = select(User).where(User.id == user_id_int)
-            user = session.exec(user_statement).first()
-            if not user:
-                raise ValueError(f"User with ID {user_id} not found.")
-            
-            # Get the most recent travel history for this user
-            statement = select(TravelHistory).where(
-                TravelHistory.user_id == user_id_int
-            ).order_by(TravelHistory.timestamp.desc()).limit(1)
-            
-            last_travel = session.exec(statement).first()
-            
-            if is_on_route:
-                # User is currently on a transportation route
-                session_timeout_minutes = 10
-                
-                if (last_travel and 
-                    last_travel.timestamp > (timestamp - timedelta(minutes=session_timeout_minutes))):
-                    
-     
-                    if last_travel.listLatitude is None:
-                        last_travel.listLatitude = [last_travel.startLatitude]
-                    if last_travel.listLongitude is None:
-                        last_travel.listLongitude = [last_travel.startLongitude]
-                    
-                    last_travel.listLatitude.append(lat)
-                    last_travel.listLongitude.append(lon)
-                    
-                    duration_seconds = (timestamp - last_travel.timestamp).total_seconds()
-                    last_travel.duration = duration_seconds
-                    
-                    # Calculate total distance traveled using all coordinates
-                    if len(last_travel.listLatitude) > 1:
-                        try:
-                            distance = calculate_total_distance(
-                                last_travel.listLatitude, 
-                                last_travel.listLongitude
-                            )
-                            last_travel.distance = distance
-                        except Exception as e:
-                            print(f"Error calculating distance: {e}")
-                            last_travel.distance = 0.0
-                    
-                    # Update the session in database
-                    session.add(last_travel)
-                    session.commit()
-                    
-                    return {
-                        "on_transport": True,
-                        "session_type": "continuing",
-                        "duration": duration_seconds,
-                        "distance": last_travel.distance,
-                        "transport_type": detect_transport_type(lat, lon),
-                        "travel_id": last_travel.id
-                    }
-                else:
-                    # Start new travel session
-                    try:
-                        new_travel = TravelHistory(
-                            user_id=user_id_int,
-                            timestamp=timestamp,
-                            startLatitude=lat,
-                            startLongitude=lon,
-                            listLatitude=[lat],
-                            listLongitude=[lon],
-                            distance=0.0,
-                            duration=0.0
-                        )
-                        session.add(new_travel)
-                        session.commit()
-                        session.refresh(new_travel)
-                        
-                        return {
-                            "on_transport": True,
-                            "session_type": "new",
-                            "duration": 0.0,
-                            "distance": 0.0,
-                            "transport_type": detect_transport_type(lat, lon),
-                            "travel_id": new_travel.id
-                        }
-                    except Exception as e:
-                        print(f"Error creating new travel session: {e}")
-                        return {
-                            "on_transport": False,
-                            "session_type": "error",
-                            "duration": 0.0,
-                            "distance": 0.0,
-                            "transport_type": None,
-                            "travel_id": None
-                        }
-            else:
-                # User is not on a transportation route
-                session_end_timeout_minutes = 15
-                minimum_valid_duration_seconds = 120  # 2 minutes
-                
-                if (last_travel and 
-                    last_travel.timestamp > (timestamp - timedelta(minutes=session_end_timeout_minutes))):
-                    
-                    # Recently was on transport, consider this the end of travel session
-                    final_duration = (timestamp - last_travel.timestamp).total_seconds()
-                    
-                    if final_duration > minimum_valid_duration_seconds:
-                        # Valid travel session completed
-                        last_travel.duration = final_duration
-                        session.add(last_travel)
-                        session.commit()
-                        
-                        return {
-                            "on_transport": False,
-                            "session_type": "ended",
-                            "duration": final_duration,
-                            "distance": last_travel.distance,
-                            "transport_type": detect_transport_type(lat, lon),
-                            "travel_id": last_travel.id
-                        }
-                    else:
-                        # Session too short to be valid transport, remove it
-                        try:
-                            session.delete(last_travel)
-                            session.commit()
-                        except Exception as e:
-                            print(f"Error deleting invalid travel session: {e}")
-                        
-                        return {
-                            "on_transport": False,
-                            "session_type": "invalid",
-                            "duration": 0.0,
-                            "distance": 0.0,
-                            "transport_type": None,
-                            "travel_id": None
-                        }
-                
-                # No active or recent travel session
+            observed_at = datetime.fromisoformat(timestamp) if isinstance(timestamp, str) else timestamp
+        except ValueError:
+            observed_at = datetime.now(timezone.utc)
+    if observed_at.tzinfo is not None:
+        observed_at = observed_at.astimezone(timezone.utc).replace(tzinfo=None)
+
+    user_id = int(user_id)
+    on_route = is_user_on_any_nearby_route(lat, lon)
+    transport_type = detect_transport_type(lat, lon)[0] if on_route else "unknown"
+    session_type = "none"
+    points_awarded = 0
+    ride = None
+
+    with get_session() as session:
+        # Serialize the active ride transition and reward on SQLite.
+        session.execute(text("BEGIN IMMEDIATE"))
+        if session.get(User, user_id) is None:
+            raise ValueError("Account not found")
+        active = session.get(ActiveTravel, user_id)
+        if active:
+            ride = session.get(TravelHistory, active.travel_id)
+            last_observation = ride.timestamp + timedelta(seconds=ride.duration)
+            if observed_at <= last_observation:
                 return {
-                    "on_transport": False,
+                    "on_transport": on_route,
                     "session_type": "none",
-                    "duration": 0.0,
-                    "distance": 0.0,
-                    "transport_type": None,
-                    "travel_id": None
+                    "duration": 0,
+                    "distance": 0,
+                    "transport_type": transport_type,
+                    "travel_id": None,
+                    "points_awarded": 0,
                 }
-                
-    except Exception as e:
-        print(f"Database error in gpsinput: {e}")
-        return {
-            "on_transport": False,
-            "session_type": "error",
-            "duration": 0.0,
-            "distance": 0.0,
-            "transport_type": None,
-            "travel_id": None
+
+            stale = observed_at - last_observation > TRACKING_TIMEOUT
+            if stale or not on_route:
+                if not stale:
+                    ride.duration = (observed_at - ride.timestamp).total_seconds()
+                points_awarded = complete_ride(session, active, ride)
+                session_type = "ended" if points_awarded else "invalid"
+                if not points_awarded:
+                    ride = None
+                active = None
+                session.flush()
+
+        if on_route and active is None:
+            ride = TravelHistory(
+                user_id=user_id,
+                timestamp=observed_at,
+                startLatitude=lat,
+                startLongitude=lon,
+                listLatitude=[lat],
+                listLongitude=[lon],
+                distance=0,
+                duration=0,
+            )
+            session.add(ride)
+            session.flush()
+            session.add(ActiveTravel(user_id=user_id, travel_id=ride.id))
+            session_type = "new"
+        elif on_route:
+            ride.listLatitude = [*(ride.listLatitude or [ride.startLatitude]), lat]
+            ride.listLongitude = [*(ride.listLongitude or [ride.startLongitude]), lon]
+            ride.duration = (observed_at - ride.timestamp).total_seconds()
+            ride.distance = calculate_total_distance(ride.listLatitude, ride.listLongitude)
+            session_type = "continuing"
+
+        result = {
+            "on_transport": on_route,
+            "session_type": session_type,
+            "duration": ride.duration if ride else 0,
+            "distance": ride.distance if ride else 0,
+            "transport_type": transport_type,
+            "travel_id": ride.id if ride else None,
+            "points_awarded": points_awarded,
         }
+        session.commit()
+        return result
 
 
 def calculate_total_distance(latitudes, longitudes):
@@ -1043,7 +940,7 @@ def detect_transport_type(lat, lon, speed_kmh=None, travel_history=None):
 def get_user_travel_stats(user_id, timeframe="daily"):
     """Get user travel statistics for different timeframes"""
     from misc.db import get_session
-    from misc.models import TravelHistory
+    from misc.models import ActiveTravel, TravelHistory
     from sqlmodel import select
     from datetime import datetime, timedelta
     
@@ -1062,7 +959,8 @@ def get_user_travel_stats(user_id, timeframe="daily"):
         statement = select(TravelHistory).where(
             TravelHistory.user_id == int(user_id),
             TravelHistory.timestamp >= start_time,
-            TravelHistory.duration > 120  # Only count trips longer than 2 minutes
+            TravelHistory.duration >= MIN_RIDE_SECONDS,
+            TravelHistory.id.not_in(select(ActiveTravel.travel_id))
         )
         
         travels = session.exec(statement).all()
@@ -1359,9 +1257,6 @@ def calculate_distance(lat1: float, lon1: float, lat2: float, lon2: float) -> fl
     r = 6371  # Earth's radius in kilometers
     
     return r * c
-
-def gpsinput(user, lat, lon):
-    return is_user_on_any_nearby_route(lat, lon)
 
 def get_user_points(user_id):
     """Get user's current points from the database"""
