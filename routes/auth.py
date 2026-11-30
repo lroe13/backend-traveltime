@@ -1,116 +1,81 @@
-from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
-from sqlalchemy.orm import Session
-from auth.accountManagment import get_current_user
-from misc import schemas, models, db
+from fastapi import APIRouter, Depends, HTTPException, Response, status
+from pydantic import EmailStr
+from sqlmodel import Session
+
 import auth
+from auth.accountManagment import get_current_user, is_token_valid, oauth2_scheme, optional_oauth2_scheme
+from misc import db, schemas
 
 app = APIRouter(tags=["Authentication"])
 
-@app.post("/register", 
-          response_model=schemas.Token,
-          status_code=status.HTTP_201_CREATED)
-async def register(
-    user: schemas.UserCreate,
-    session: Session = Depends(db.get_session)
-):
-    return await auth.register(user, session)
 
-@app.post("/login", response_model=schemas.Token)
-async def login(
-    credentials: schemas.UserLogin,
-    session: Session = Depends(db.get_session)
-):
-    return await auth.login(credentials, session)
+@app.post("/register", response_model=schemas.Token, status_code=status.HTTP_201_CREATED)
+def register(user: schemas.UserCreate, session: Session = Depends(db.session_dependency)):
+    return auth.register(user, session)
+
+
+@app.post("/login", response_model=schemas.Token | schemas.MFAChallenge)
+def login(credentials: schemas.UserLogin, session: Session = Depends(db.session_dependency)):
+    return auth.login(credentials, session)
+
 
 @app.post("/logout")
-async def logout(token: str = Depends(schemas.oauth2_scheme)):
-    return await auth.logout(token)
+def logout(token: str = Depends(oauth2_scheme)):
+    return auth.logout(token)
 
-@app.post("/refresh-token",
-          response_model=schemas.Token)
-async def refresh_token(
-    token: str = Depends(schemas.oauth2_scheme),
-    session: Session = Depends(db.get_session)
-):
-    """Refresh access token using refresh token"""
-    return await auth.refresh_token(token, session) # type: ignore
 
-@app.post("/check-token", 
-            summary="Check token validity",
-            description="Validates the provided access token")
-async def check_token(
+@app.post("/refresh-token", status_code=status.HTTP_501_NOT_IMPLEMENTED, include_in_schema=False)
+def refresh_token():
+    raise HTTPException(status_code=status.HTTP_501_NOT_IMPLEMENTED, detail="Sign in again to renew your session")
+
+
+@app.post("/check-token")
+def check_token(
     response: Response,
-    access_token: schemas.Token = Depends(schemas.Token),
-    session: Session = Depends(db.get_session)
+    access_token: str | None = None,
+    token: str | None = Depends(optional_oauth2_scheme),
 ):
-    """Check if the provided access token is valid"""
-    try:
-        payload = await auth.check_token(access_token.access_token)
+    """Check a bearer token, with query parameter support for older clients."""
+    candidate = token or access_token
+    if candidate and is_token_valid(candidate):
+        return {"valid": True}
 
-        if not payload:
-            response.status_code = 404
-            return {"valid": False, "error": "Token not found"}
-        else:
-            return {"valid": True}
-    except Exception as e:
-            return {"valid": False, "error": str(e)}
+    response.status_code = status.HTTP_404_NOT_FOUND
+    return {"valid": False, "error": "Token not found"}
+
 
 @app.post("/password-reset/initiate")
-async def initiate_password_reset(
-    email: str,
-    session: Session = Depends(db.get_session)
-):
-    return await auth.initiate_password_reset(email, session) # type: ignore
+def initiate_password_reset(email: EmailStr, session: Session = Depends(db.session_dependency)):
+    return auth.initiate_password_reset(email, session)
+
 
 @app.post("/password-reset/confirm")
-async def confirm_password_reset(
-    reset_data: schemas.PasswordResetConfirm,
-    session: Session = Depends(db.get_session)
-):
-    return await auth.confirm_password_reset(reset_data, session) # type: ignore
+def confirm_password_reset(reset_data: schemas.PasswordReset, session: Session = Depends(db.session_dependency)):
+    return auth.confirm_password_reset(reset_data, session)
+
 
 @app.get("/verify-email/{token}")
-async def verify_email(
-    token: str,
-    session: Session = Depends(db.get_session)
-):
-    return await auth.verify_email(token, session) # type: ignore
+def verify_email(token: str, session: Session = Depends(db.session_dependency)):
+    return auth.verify_email(token, session)
+
 
 @app.post("/resend-verification")
-async def resend_verification(
-    email: str,
-    session: Session = Depends(db.get_session)
-):
-    """Resend email verification link to user"""
-    return await auth.request_email_verification(email, session) # type: ignore
- 
+def resend_verification(email: EmailStr, session: Session = Depends(db.session_dependency)):
+    return auth.request_email_verification(email, session)
 
 
-
-# ======================
-# Two-Factor Authentication
-# ======================
-
-@app.post("/2fa/enable",
-          summary="Enable 2FA",
-          description="Initiate two-factor authentication setup process")
-async def enable_2fa(
+@app.post("/2fa/enable", summary="Set up two-factor authentication")
+def enable_2fa(
     current_user: dict = Depends(get_current_user),
-    session: Session = Depends(db.get_session)
+    session: Session = Depends(db.session_dependency),
 ):
-    """Enable two-factor authentication for user"""
-    return await auth.enable_2fa(current_user, session) # type: ignore
- 
+    return auth.enable_2fa(current_user, session)
 
 
-@app.post("/2fa/verify",
-          response_model=schemas.Token,
-          summary="Verify 2FA code",
-          description="Validate two-factor authentication code")
-async def verify_2fa(
+@app.post("/2fa/verify", response_model=schemas.Token, summary="Verify a two-factor authentication code")
+def verify_2fa(
     verification: schemas.MFAVerification,
-    session: Session = Depends(db.get_session)
+    token: str = Depends(oauth2_scheme),
+    session: Session = Depends(db.session_dependency),
 ):
-    """Verify MFA code and return access token"""
-    return await auth.verify_2fa(verification, session) # type: ignore
- 
+    return auth.verify_2fa(verification, token, session)

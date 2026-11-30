@@ -10,7 +10,7 @@ app = APIRouter(tags=["admin"], prefix="/admin")
 async def delete_user(
     user_id: int,
     current_user: dict = Depends(get_current_user),
-    session: Session = Depends(db.get_session)
+    session: Session = Depends(db.session_dependency)
 ):
     roles = current_user.get("roles", [])
     if "admin" not in roles:
@@ -28,7 +28,7 @@ async def suspend_user(
     user_id: int,
     reason: str,
     current_user: dict = Depends(get_current_user),
-    session: Session = Depends(db.get_session)
+    session: Session = Depends(db.session_dependency)
 ):
     roles = current_user.get("roles", [])
     if "admin" not in roles:
@@ -45,7 +45,7 @@ async def suspend_user(
 async def reinstate_user(
     user_id: int,
     current_user: dict = Depends(get_current_user),
-    session: Session = Depends(db.get_session)
+    session: Session = Depends(db.session_dependency)
 ):
     roles = current_user.get("roles", [])
     if "admin" not in roles:

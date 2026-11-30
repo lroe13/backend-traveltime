@@ -1,12 +1,22 @@
-from pydantic import BaseModel, EmailStr
+from pydantic import BaseModel, EmailStr, Field, field_validator
 from typing import Optional
 import time 
 # === Pydantic Schemas ===
-class UserCreate(BaseModel):
+class PasswordInput(BaseModel):
+    password: str = Field(min_length=1)
+
+    @field_validator("password")
+    @classmethod
+    def limit_password_bytes(cls, password: str) -> str:
+        if len(password.encode()) > 72:
+            raise ValueError("Password exceeds 72 bytes")
+        return password
+
+
+class UserCreate(PasswordInput):
     email: EmailStr
-    password: str
     name: str
-    username: str
+    username: str = Field(min_length=1, max_length=50)
     phonenumber: str
     address: str
 
@@ -18,6 +28,12 @@ class Token(BaseModel):
     access_token: str
     token_type: str = "bearer"
     userID: Optional[int]
+
+class MFAChallenge(BaseModel):
+    temp_token: str
+    mfa_required: bool
+    userID: int
+
 
 class LocationPing(BaseModel):
     user_id: str
@@ -37,9 +53,8 @@ class oauth2_scheme(BaseModel):
     grant_type: str = "authorization_code"
     scope: Optional[str] = None
 
-class PasswordReset(BaseModel):
+class PasswordReset(PasswordInput):
     email: EmailStr
-    password: str
     token: str
     timestamp: str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
 
@@ -49,9 +64,8 @@ class PasswordResetConfirm(BaseModel):
     timestamp: str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
 
 class MFAVerification(BaseModel):
-    user_id: str
-    mfa_code: str
-    timestamp: str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
+    user_id: int
+    mfa_code: str = Field(pattern=r"^[0-9]{6}$")
 
 # Gambling Schemas
 class GambleGameCreate(BaseModel):

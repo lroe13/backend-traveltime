@@ -1,5 +1,25 @@
-config.json
-.vscode
-__pytest_cache__
-__pycache__
-db/*.*
+# Local configuration and credentials
+/config.json
+/.env
+/.env.*
+!/.env.example
+/ssl/
+
+# Runtime data
+/db/
+/log/
+/misc/templates/pfp/
+*.db
+*.db-*
+/cached_routes*.json
+/route_analytics.pkl
+/backend.log
+
+# Python tooling
+/.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.vscode/
+.DS_Store

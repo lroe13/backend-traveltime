@@ -1,7 +1,7 @@
 from fastapi import APIRouter, Depends, Form, HTTPException, Header, File, Query, UploadFile, status
 from fastapi.responses import FileResponse
-import shutil
-import os
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 from datetime import datetime, timedelta
 from sqlmodel import Session, select
 from auth.accountManagment import get_current_user, is_token_valid
@@ -19,6 +19,7 @@ app = APIRouter(tags=["account"])
 config_data = config.config
 debug_mode = config_data['app']['debug']
 db_name = config_data['app']['nameDB']
+PROFILE_PICTURES = Path('misc/templates/pfp')
 
 def check_user_access(user_id: str, current_user: dict, session: Session) -> bool:
     """Check if current user can access the specified user's data"""
@@ -48,7 +49,7 @@ def check_user_access(user_id: str, current_user: dict, session: Session) -> boo
     return False
 
 @app.get("/user/{user_id}/points")
-def user_points(user_id: str, current_user: dict = Depends(get_current_user), session: Session = Depends(db.get_session)):
+def user_points(user_id: str, current_user: dict = Depends(get_current_user), session: Session = Depends(db.session_dependency)):
     """Get user's points."""
     try:
         # Check authorization
@@ -66,7 +67,7 @@ def user_points(user_id: str, current_user: dict = Depends(get_current_user), se
         raise HTTPException(status_code=500, detail="Error getting points")
 
 @app.get("/user/{user_id}/profile")
-def get_user_profile(user_id: str, current_user: dict = Depends(get_current_user), session: Session = Depends(db.get_session)):
+def get_user_profile(user_id: str, current_user: dict = Depends(get_current_user), session: Session = Depends(db.session_dependency)):
     """Get user profile with travel stats and achievements."""
     try:
         # Check authorization
@@ -136,7 +137,7 @@ async def update_user_profile(
     bio: Optional[str] = Form(None),
     privacy_settings: Optional[str] = Form(None),
     current_user: dict = Depends(get_current_user),
-    session: Session = Depends(db.get_session)
+    session: Session = Depends(db.session_dependency)
 ):
     """Update user profile with validation."""
     try:
@@ -216,7 +217,7 @@ async def upload_profile_picture(
     user_id: str, 
     file: UploadFile = File(...),
     current_user: dict = Depends(get_current_user),
-    session: Session = Depends(db.get_session)
+    session: Session = Depends(db.session_dependency)
 ):
     """
     Upload and process user profile picture with image validation and optimization.
@@ -237,16 +238,16 @@ async def upload_profile_picture(
             )
         
         # Check file size (max 5MB)
-        contents = await file.read()
-        if len(contents) > 5 * 1024 * 1024:
+        max_image_bytes = 5 * 1024 * 1024
+        contents = await file.read(max_image_bytes + 1)
+        if len(contents) > max_image_bytes:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST, 
                 detail="File too large (max 5MB)"
             )
         
         # Create directory if it doesn't exist
-        upload_dir = "/workspaces/backend-traveltime/misc/templates/pfp"
-        os.makedirs(upload_dir, exist_ok=True)
+        PROFILE_PICTURES.mkdir(parents=True, exist_ok=True)
         
         # Process and optimize image
         try:
@@ -260,8 +261,15 @@ async def upload_profile_picture(
             image.thumbnail((300, 300), Image.Resampling.LANCZOS)
             
             # Save optimized image
-            file_location = f"{upload_dir}/{user_id}.jpg"
-            image.save(file_location, "JPEG", quality=85, optimize=True)
+            file_location = PROFILE_PICTURES / f"{int(user_id)}.jpg"
+            with NamedTemporaryFile(dir=PROFILE_PICTURES, delete=False) as temporary:
+                temporary_path = Path(temporary.name)
+                try:
+                    image.save(temporary, "JPEG", quality=85, optimize=True)
+                    temporary.close()
+                    temporary_path.replace(file_location)
+                finally:
+                    temporary_path.unlink(missing_ok=True)
             
         except Exception as img_error:
             logging.log(f"Error processing image: {str(img_error)}", "error")
@@ -292,27 +300,17 @@ async def upload_profile_picture(
             raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Error uploading profile picture")
 
 @app.get("/user/{user_id}/picture")
-def get_user_picture(user_id: str):
-    """
-    Get user profile picture with fallback to default image.
-    """
-    file_location = f"misc/templates/pfp/{user_id}.jpg"
-    default_location = f"misc/templates/pfp/default.jpg"
-    
-    try:
-        if os.path.exists(file_location):
-            return FileResponse(file_location, media_type="image/jpeg")
-        elif os.path.exists(default_location):
-            return FileResponse(default_location, media_type="image/jpeg")
-        else:
-            # Return a simple colored square as fallback
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Profile picture not found")
-    except Exception as e:
-        logging.log(f"Error retrieving profile picture for user {user_id}: {str(e)}", "error")
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Error retrieving profile picture")
+def get_user_picture(user_id: int):
+    """Return the uploaded profile picture or the configured default."""
+    for filename in (f"{user_id}.jpg", "default.jpg"):
+        path = PROFILE_PICTURES / filename
+        if path.is_file():
+            return FileResponse(path, media_type="image/jpeg")
+    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Profile picture not found")
+
 
 @app.get("/user/{user_id}/achievements")
-def get_user_achievements(user_id: str, current_user: dict = Depends(get_current_user), session: Session = Depends(db.get_session)):
+def get_user_achievements(user_id: str, current_user: dict = Depends(get_current_user), session: Session = Depends(db.session_dependency)):
     """
     Get user achievements and badges based on travel activity.
     """
@@ -349,7 +347,7 @@ def get_user_achievements(user_id: str, current_user: dict = Depends(get_current
             raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Error retrieving achievements")
 
 @app.get("/user/{user_id}/preferences")
-def get_user_preferences_endpoint(user_id: str, current_user: dict = Depends(get_current_user), session: Session = Depends(db.get_session)):
+def get_user_preferences_endpoint(user_id: str, current_user: dict = Depends(get_current_user), session: Session = Depends(db.session_dependency)):
     """
     Get user preferences and settings.
     """
@@ -379,7 +377,7 @@ async def update_user_preferences(
     user_id: str,
     preferences: dict,
     current_user: dict = Depends(get_current_user),
-    session: Session = Depends(db.get_session)
+    session: Session = Depends(db.session_dependency)
 ):
     """
     Update user preferences and settings.
@@ -487,7 +485,7 @@ def set_user_preference(user_id: str, key: str, value, session: Session):
 
 # Legacy endpoints for backward compatibility
 @app.get("/user/{user_id}/getData")
-def user_get_data(user_id: str, current_user: dict = Depends(get_current_user), session: Session = Depends(db.get_session)):
+def user_get_data(user_id: str, current_user: dict = Depends(get_current_user), session: Session = Depends(db.session_dependency)):
     """Legacy endpoint - use /user/{user_id}/profile instead."""
     if not check_user_access(user_id, current_user, session):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied")
@@ -495,7 +493,7 @@ def user_get_data(user_id: str, current_user: dict = Depends(get_current_user), 
     return user
 
 @app.get("/user/{user_id}/getDataHours")
-async def user_get_data_hours(user_id: str, current_user: dict = Depends(get_current_user), session: Session = Depends(db.get_session)):
+async def user_get_data_hours(user_id: str, current_user: dict = Depends(get_current_user), session: Session = Depends(db.session_dependency)):
     """Legacy endpoint for user hours data."""
     if not check_user_access(user_id, current_user, session):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied")

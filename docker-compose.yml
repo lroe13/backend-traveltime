@@ -10,7 +10,7 @@ services:
     environment:
       - APP_DEBUG=false
       - APP_BASE_URL=http://localhost:8000
-      - JWT_SECRET_KEY=${JWT_SECRET_KEY:-your-secret-key-here}
+      - JWT_SECRET_KEY=${JWT_SECRET_KEY:-}
       - EMAIL_ENABLED=false
     volumes:
       - ./db:/app/db

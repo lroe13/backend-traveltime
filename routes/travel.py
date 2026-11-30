@@ -1,38 +1,47 @@
-from fastapi import APIRouter, Request
-from auth.accountManagment import is_token_valid
-from misc import schemas
-from misc.schemas import ManualRideLog
-from misc.models import ManualRide
-from misc.db import get_session
-import travel
-from misc import config, db, models
-from levels.calcXP import calcXP
-from datetime import datetime
-from sqlmodel import Session, select
-import json
-from collections import defaultdict
 import statistics
+from collections import defaultdict
+from datetime import datetime, timedelta
+
+from fastapi import APIRouter, Depends, HTTPException
+from sqlmodel import select
+
+import travel
+from auth.accountManagment import get_current_user
+from levels.calcXP import award_ride
+from misc import config, models, schemas
+from misc.db import get_session
+from misc.models import ActiveTravel, ManualRide, TravelHistory, User
+from misc.schemas import ManualRideLog
 
 app = APIRouter(tags=["travel"])
-config_data = config.config
-debug_mode = config_data['app']['debug']
-base_url = config_data['app']['baseURL']
-db_name = config_data['app']['nameDB']
+debug_mode = config.config["app"]["debug"]
 
-@app.post("/gps/track/{user_id}")
-async def track_gps_location(user_id: str, ping: schemas.LocationPing, request: Request):
+
+def require_own_travel_data(
+    user_id: str, current_user: dict = Depends(get_current_user)
+) -> None:
+    if not user_id.isascii() or not user_id.isdecimal():
+        raise HTTPException(status_code=422, detail="Invalid user ID")
+    if current_user.get("sub") not in {user_id, f"{user_id}a"}:
+        raise HTTPException(status_code=403, detail="Access denied")
+
+
+def require_admin(current_user: dict = Depends(get_current_user)) -> None:
+    if "admin" not in current_user.get("roles", []):
+        raise HTTPException(status_code=403, detail="Admin required")
+
+
+def current_user_id(current_user: dict = Depends(get_current_user)) -> int:
+    subject = current_user.get("sub", "").removesuffix("a")
+    if not subject.isascii() or not subject.isdecimal():
+        raise HTTPException(status_code=401, detail="Invalid account credentials")
+    return int(subject)
+
+
+@app.post("/gps/track/{user_id}", dependencies=[Depends(require_own_travel_data)])
+def track_gps_location(user_id: str, ping: schemas.LocationPing):
     """Track user's GPS location and detect if they're on public transport."""
-    headers = request.headers
-    auth = str(headers.get("Authorization", ""))
-    
-    if not is_token_valid(auth):
-        return {"error": "Unauthorized"}
-    
     try:
-        # Basic validation
-        if not user_id or not user_id.isdigit():
-            return {"error": "Invalid user ID"}
-        
         if not (-90 <= ping.latitude <= 90) or not (-180 <= ping.longitude <= 180):
             return {"error": "Invalid coordinates"}
         
@@ -79,23 +88,11 @@ async def track_gps_location(user_id: str, ping: schemas.LocationPing, request: 
             "user_id": user_id
         }
         
-        # Award XP if trip ended
-        if result.get("session_type") == "ended" and result.get("duration", 0) > 0:
-            duration_minutes = result["duration"] / 60
-            
-            if duration_minutes >= 2:  # Only meaningful trips
-                try:
-                    xp = calcXP(user_id, duration_minutes)
-                    response_data["xp_awarded"] = xp
-                except Exception:
-                    pass  # XP calculation failed, no big deal
-                
-                try:
-                    daily_stats = travel.get_user_travel_stats(user_id, "daily")
-                    response_data["daily_stats"] = daily_stats
-                except Exception:
-                    pass  # Stats failed, whatever
-        
+        if points_awarded := result.get("points_awarded", 0):
+            response_data["points_awarded"] = points_awarded
+            response_data["xp_awarded"] = True
+            response_data["daily_stats"] = travel.get_user_travel_stats(user_id, "daily")
+
         return {"success": True, "data": response_data}
         
     except Exception as e:
@@ -104,8 +101,14 @@ async def track_gps_location(user_id: str, ping: schemas.LocationPing, request: 
         return {"error": "Something went wrong"}
 
 
-@app.post("/heartbeat/{user_id}")
-async def heartbeat(user_id: str, ping: schemas.LocationPing, request: Request):
+@app.post("/gps/stop/{user_id}", dependencies=[Depends(require_own_travel_data)])
+def stop_gps_tracking(user_id: str):
+    points = travel.stop_tracking(int(user_id))
+    return {"success": True, "data": {"points_awarded": points}}
+
+
+@app.post("/heartbeat/{user_id}", dependencies=[Depends(require_own_travel_data)])
+def heartbeat(user_id: str, ping: schemas.LocationPing):
     """
     Legacy GPS heartbeat endpoint - redirects to new tracking endpoint.
     
@@ -113,27 +116,20 @@ async def heartbeat(user_id: str, ping: schemas.LocationPing, request: Request):
     This endpoint is maintained for backwards compatibility.
     """
     # Redirect to the new enhanced endpoint
-    return await track_gps_location(user_id, ping, request)
+    return track_gps_location(user_id, ping)
 
-@app.get("/travel/stats/{user_id}")
-async def get_travel_statistics(user_id: str, timeframe: str = "daily", request: Request = None):
+@app.get("/travel/stats/{user_id}", dependencies=[Depends(require_own_travel_data)])
+async def get_travel_statistics(user_id: str, timeframe: str = "daily"):
     """
     Get user travel statistics for different timeframes.
     
     Args:
         user_id: User identifier
         timeframe: One of 'daily', 'weekly', 'monthly', 'all'
-        request: FastAPI request object for headers
         
     Returns:
         JSON response with travel statistics
     """
-    headers = request.headers if request else {}
-    auth = str(headers.get("Authorization", ""))
-    
-    if not is_token_valid(auth):
-        return {"error": "Invalid JWT"}
-    
     try:
         if timeframe not in ["daily", "weekly", "monthly", "all"]:
             return {"error": "Invalid timeframe. Use 'daily', 'weekly', 'monthly', or 'all'"}
@@ -147,53 +143,43 @@ async def get_travel_statistics(user_id: str, timeframe: str = "daily", request:
         else:
             return {"error": "Server error occurred"}
 
-@app.get("/travel/history/{user_id}")
-async def get_travel_history(user_id: str, limit: int = 10, request: Request = None):
+@app.get("/travel/history/{user_id}", dependencies=[Depends(require_own_travel_data)])
+async def get_travel_history(user_id: str, limit: int = 10):
     """
     Get user's recent travel history.
     
     Args:
         user_id: User identifier
         limit: Number of recent trips to return (default 10, max 50)
-        request: FastAPI request object for headers
         
     Returns:
         JSON response with travel history
     """
-    headers = request.headers if request else {}
-    auth = str(headers.get("Authorization", ""))
-    
-    if not is_token_valid(auth):
-        return {"error": "Invalid JWT"}
-    
     try:
-        from misc.db import get_session
-        from misc.models import TravelHistory
-        from sqlmodel import select
-        
         # Limit the number of results to prevent abuse
         limit = min(max(1, limit), 50)
         
         with get_session() as session:
             statement = select(TravelHistory).where(
                 TravelHistory.user_id == int(user_id),
-                TravelHistory.duration > 120  # Only show trips longer than 2 minutes
+                TravelHistory.duration >= travel.MIN_RIDE_SECONDS,
+                TravelHistory.id.not_in(select(ActiveTravel.travel_id))
             ).order_by(TravelHistory.timestamp.desc()).limit(limit)
             
             travels = session.exec(statement).all()
             
             travel_data = []
-            for travel in travels:
+            for ride in travels:
                 travel_data.append({
-                    "id": travel.id,
-                    "timestamp": travel.timestamp.isoformat(),
-                    "duration_minutes": round(travel.duration / 60, 2),
-                    "distance_km": round(travel.distance, 2),
+                    "id": ride.id,
+                    "timestamp": ride.timestamp.isoformat(),
+                    "duration_minutes": round(ride.duration / 60, 2),
+                    "distance_km": round(ride.distance, 2),
                     "start_location": {
-                        "latitude": travel.startLatitude,
-                        "longitude": travel.startLongitude
+                        "latitude": ride.startLatitude,
+                        "longitude": ride.startLongitude
                     },
-                    "route_points": len(travel.listLatitude) if travel.listLatitude else 1
+                    "route_points": len(ride.listLatitude) if ride.listLatitude else 1
                 })
             
             return {"success": True, "data": {
@@ -207,8 +193,8 @@ async def get_travel_history(user_id: str, limit: int = 10, request: Request = N
         else:
             return {"error": "Server error occurred"}
 
-@app.get("/gps/status/{user_id}")
-async def get_tracking_status(user_id: str, request: Request):
+@app.get("/gps/status/{user_id}", dependencies=[Depends(require_own_travel_data)])
+async def get_tracking_status(user_id: str):
     """
     Get current GPS tracking status for a user without submitting new location data.
     
@@ -217,34 +203,11 @@ async def get_tracking_status(user_id: str, request: Request):
     
     Args:
         user_id: Unique identifier for the user
-        request: FastAPI request object containing authentication headers
     
     Returns:
         JSON response with current tracking status and travel statistics
     """
-    headers = request.headers
-    auth = str(headers.get("Authorization", ""))
-    
-    if not is_token_valid(auth):
-        return {
-            "error": "Unauthorized",
-            "message": "Invalid or missing token",
-            "code": "AUTH_INVALID"
-        }
-    
     try:
-        if not user_id or not user_id.isdigit():
-            return {
-                "error": "Invalid user ID",
-                "message": "User ID must be a valid numeric string",
-                "code": "INVALID_USER_ID"
-            }
-        
-        from misc.db import get_session
-        from misc.models import TravelHistory, User
-        from sqlmodel import select
-        from datetime import datetime, timedelta
-        
         with get_session() as session:
             # Verify user exists
             user_statement = select(User).where(User.id == int(user_id))
@@ -268,11 +231,10 @@ async def get_tracking_status(user_id: str, request: Request):
             is_active_session = False
             session_data = None
             
-            if last_travel:
-                time_since_last = (now - last_travel.timestamp).total_seconds()
-                
-                # Consider session active if within 10 minutes and has valid duration
-                if time_since_last <= 600 and last_travel.duration > 0:
+            active = session.get(ActiveTravel, int(user_id))
+            if last_travel and active and last_travel.id == active.travel_id:
+                last_observation = last_travel.timestamp + timedelta(seconds=last_travel.duration)
+                if now - last_observation <= travel.TRACKING_TIMEOUT:
                     is_active_session = True
                     session_data = {
                         "travel_id": last_travel.id,
@@ -333,8 +295,8 @@ async def get_tracking_status(user_id: str, request: Request):
         return error_response
 
 
-@app.get("/gps/routes/nearby")
-async def get_nearby_routes(latitude: float, longitude: float, radius: int = 1000, request: Request = None):
+@app.get("/gps/routes/nearby", dependencies=[Depends(get_current_user)])
+async def get_nearby_routes(latitude: float, longitude: float, radius: int = 1000):
     """
     Get nearby public transportation routes for given GPS coordinates.
     
@@ -345,21 +307,10 @@ async def get_nearby_routes(latitude: float, longitude: float, radius: int = 100
         latitude: GPS latitude coordinate (-90 to 90)
         longitude: GPS longitude coordinate (-180 to 180)  
         radius: Search radius in meters (default: 1000, max: 5000)
-        request: FastAPI request object for authentication
     
     Returns:
         JSON response with nearby transportation routes
     """
-    headers = request.headers if request else {}
-    auth = str(headers.get("Authorization", ""))
-    
-    if not is_token_valid(auth):
-        return {
-            "error": "Unauthorized", 
-            "message": "Invalid or missing token",
-            "code": "AUTH_INVALID"
-        }
-    
     try:
         # Validate coordinates
         if not (-90 <= latitude <= 90):
@@ -431,8 +382,8 @@ async def get_nearby_routes(latitude: float, longitude: float, radius: int = 100
         return error_response
 
 
-@app.post("/admin/routes/refresh")
-async def refresh_route_cache(request: Request):
+@app.post("/admin/routes/refresh", dependencies=[Depends(require_admin)])
+async def refresh_route_cache():
     """
     Admin endpoint to refresh the route cache.
     
@@ -440,21 +391,10 @@ async def refresh_route_cache(request: Request):
     configured APIs and rebuilds the spatial index for better performance.
     
     Args:
-        request: FastAPI request object containing authentication headers
     
     Returns:
         JSON response with cache refresh status
     """
-    headers = request.headers
-    auth = str(headers.get("Authorization", ""))
-    
-    if not is_token_valid(auth):
-        return {
-            "error": "Unauthorized",
-            "message": "Invalid or missing token",
-            "code": "AUTH_INVALID"
-        }
-    
     try:
         # Force refresh the route cache
         start_time = datetime.utcnow()
@@ -491,27 +431,16 @@ async def refresh_route_cache(request: Request):
         return error_response
 
 
-@app.get("/admin/routes/status")
-async def get_route_cache_status(request: Request):
+@app.get("/admin/routes/status", dependencies=[Depends(require_admin)])
+async def get_route_cache_status():
     """
     Admin endpoint to get route cache status and statistics.
     
     Args:
-        request: FastAPI request object containing authentication headers
     
     Returns:
         JSON response with route cache status and performance metrics
     """
-    headers = request.headers
-    auth = str(headers.get("Authorization", ""))
-    
-    if not is_token_valid(auth):
-        return {
-            "error": "Unauthorized",
-            "message": "Invalid or missing token", 
-            "code": "AUTH_INVALID"
-        }
-    
     try:
         import os
         
@@ -572,19 +501,9 @@ async def get_route_cache_status(request: Request):
         return error_response
 
 
-# Import additional modules for analytics
-from misc import models
-from sqlmodel import Session, select
-import json
-from collections import defaultdict
-import statistics
-
-@app.get("/analytics/popular-routes")
-async def get_popular_routes(request: Request, limit: int = 10):
+@app.get("/analytics/popular-routes", dependencies=[Depends(get_current_user)])
+async def get_popular_routes(limit: int = 10):
     """Get the most popular bus/train routes."""
-    if not is_token_valid(str(request.headers.get("Authorization", ""))):
-        return {"error": "Unauthorized"}
-    
     try:
         limit = min(max(1, limit), 50)  # Between 1 and 50
         popular_routes = travel.route_analytics.get_popular_routes(limit)
@@ -617,12 +536,9 @@ async def get_popular_routes(request: Request, limit: int = 10):
     except Exception as e:
         return {"error": f"Failed to get routes: {str(e)}" if debug_mode else "Server error"}
 
-@app.get("/analytics/operator-stats")
-async def get_operator_stats(request: Request):
+@app.get("/analytics/operator-stats", dependencies=[Depends(get_current_user)])
+async def get_operator_stats():
     """Get stats on different transport operators."""
-    if not is_token_valid(str(request.headers.get("Authorization", ""))):
-        return {"error": "Unauthorized"}
-    
     try:
         operator_stats = travel.route_analytics.get_operator_stats()
         total_routes = sum(sum(types.values()) for types in operator_stats.values())
@@ -654,27 +570,16 @@ async def get_operator_stats(request: Request):
     except Exception as e:
         return {"error": f"Failed: {str(e)}" if debug_mode else "Server error"}
 
-@app.get("/analytics/transport-patterns")
-async def get_transport_patterns(request: Request):
+@app.get("/analytics/transport-patterns", dependencies=[Depends(get_current_user)])
+async def get_transport_patterns():
     """
     Get learned transport patterns and type detection analytics.
     
     Args:
-        request: FastAPI request object containing authentication headers
     
     Returns:
         JSON response with transport patterns, detection accuracy, and learning statistics
     """
-    headers = request.headers
-    auth = str(headers.get("Authorization", ""))
-    
-    if not is_token_valid(auth):
-        return {
-            "error": "Unauthorized",
-            "message": "Invalid or missing token",
-            "code": "AUTH_INVALID"
-        }
-    
     try:
         # Get transport patterns from analytics
         transport_patterns = {}
@@ -735,45 +640,27 @@ async def get_transport_patterns(request: Request):
             
         return error_response
 
-@app.get("/analytics/user/{user_id}/travel-insights")
-async def get_user_travel_insights(user_id: str, request: Request):
+@app.get("/analytics/user/{user_id}/travel-insights", dependencies=[Depends(require_own_travel_data)])
+async def get_user_travel_insights(user_id: str):
     """
     Get personalized travel insights and analytics for a specific user.
     
     Args:
         user_id: User ID to get travel insights for
-        request: FastAPI request object containing authentication headers
     
     Returns:
         JSON response with user travel patterns, preferences, and personalized analytics
     """
-    headers = request.headers
-    auth = str(headers.get("Authorization", ""))
-    
-    if not is_token_valid(auth):
-        return {
-            "error": "Unauthorized",
-            "message": "Invalid or missing token",
-            "code": "AUTH_INVALID"
-        }
-    
     try:
-        # Validate user ID
-        if not user_id or not user_id.isdigit():
-            return {
-                "error": "Invalid user ID",
-                "message": "User ID must be a valid numeric string",
-                "code": "INVALID_USER_ID"
-            }
-        
-        # Get user travel data from database
-        session = next(db.get_session())
-        
-        # Query user's travel sessions
-        user_travels = session.exec(
-            select(models.Travel).where(models.Travel.user_id == int(user_id))
-        ).all()
-        
+        with get_session() as session:
+            user_travels = session.exec(
+                select(TravelHistory).where(
+                    TravelHistory.user_id == int(user_id),
+                    TravelHistory.duration >= travel.MIN_RIDE_SECONDS,
+                    TravelHistory.id.not_in(select(ActiveTravel.travel_id)),
+                )
+            ).all()
+
         if not user_travels:
             return {
                 "success": True,
@@ -787,13 +674,13 @@ async def get_user_travel_insights(user_id: str, request: Request):
         
         # Convert to dictionary format for analysis
         travel_data = []
-        for travel in user_travels:
+        for ride in user_travels:
             travel_data.append({
-                "transport_type": travel.transport_type or "unknown",
-                "distance": travel.distance or 0,
-                "duration": travel.duration or 0,
-                "avg_speed": (travel.distance / (travel.duration / 3600)) if travel.duration and travel.distance else 0,
-                "timestamp": travel.timestamp.isoformat() if travel.timestamp else None
+                "transport_type": "unknown",
+                "distance": ride.distance,
+                "duration": ride.duration,
+                "avg_speed": ride.distance / (ride.duration / 3600),
+                "timestamp": ride.timestamp.isoformat(),
             })
         
         # Analyze travel patterns
@@ -806,8 +693,8 @@ async def get_user_travel_insights(user_id: str, request: Request):
         
         # Transport type preferences
         transport_usage = defaultdict(int)
-        for travel in travel_data:
-            transport_usage[travel["transport_type"]] += 1
+        for ride in travel_data:
+            transport_usage[ride["transport_type"]] += 1
         
         preferred_transport = max(transport_usage.items(), key=lambda x: x[1]) if transport_usage else ("unknown", 0)
         
@@ -861,19 +748,9 @@ async def get_user_travel_insights(user_id: str, request: Request):
             
         return error_response
 
-@app.get("/analytics/dashboard")
-async def get_analytics_dashboard(request: Request):
+@app.get("/analytics/dashboard", dependencies=[Depends(require_admin)])
+async def get_analytics_dashboard():
     """Get analytics dashboard for admin monitoring."""
-    headers = request.headers
-    auth = str(headers.get("Authorization", ""))
-    
-    if not is_token_valid(auth):
-        return {
-            "error": "Unauthorized",
-            "message": "Invalid or missing token",
-            "code": "AUTH_INVALID"
-        }
-    
     try:
         # Get all analytics data
         popular_routes = travel.route_analytics.get_popular_routes(5)
@@ -958,101 +835,33 @@ async def get_analytics_dashboard(request: Request):
             
         return error_response
 
-from misc.models import ManualRide
-from misc.schemas import ManualRideLog
-from misc.db import get_session
-from fastapi import Depends
-
 @app.post("/rides/manual")
 async def log_manual_ride(
-    ride: ManualRideLog,
-    request: Request
+    ride: ManualRideLog, user_id: int = Depends(current_user_id)
 ):
-    """Log a manual ride entry for the authenticated user."""
-    headers = request.headers
-    auth = str(headers.get("Authorization", ""))
-    
-    # Validate JWT and extract user_id
-    if not is_token_valid(auth.replace("Bearer ", "")):
-        return {"success": False, "error": "Unauthorized"}
-    
-    try:
-        # Extract user_id from JWT using existing function
-        from auth.accountManagment import decode_access_token
-        payload = decode_access_token(auth.replace("Bearer ", ""))
-        if not payload:
-            return {"success": False, "error": "Invalid token"}
-        
-        # Extract user_id from 'sub' field (format: "user_id" + "a")
-        sub = payload.get("sub")
-        if not sub or not sub.endswith("a"):
-            return {"success": False, "error": "Invalid token format"}
-        
-        user_id = int(sub[:-1])  # Remove the 'a' suffix
-        
-    except Exception as e:
-        return {"success": False, "error": f"Invalid token: {str(e)}"}
-    
+    """Save a ride and award XP in the same transaction."""
     try:
         with get_session() as session:
-            manual_ride = ManualRide(
-                user_id=user_id,
-                transport_type=ride.transport_type,
-                start_location=ride.start_location,
-                end_location=ride.end_location,
-                duration_minutes=ride.duration_minutes,
-                distance_km=ride.distance_km,
-                date=ride.date,
-                time=ride.time,
-                notes=ride.notes,
-                manual_entry=ride.manual_entry
-            )
+            manual_ride = ManualRide(user_id=user_id, **ride.model_dump())
             session.add(manual_ride)
-            session.commit()
-            session.refresh(manual_ride)
-            
-            # Calculate and award XP for manual rides if duration is significant
+            session.flush()
+            result = {"success": True, "ride_id": manual_ride.id}
             if ride.duration_minutes >= 2:
-                try:
-                    xp = calcXP(str(user_id), ride.duration_minutes)
-                    return {"success": True, "ride_id": manual_ride.id, "xp_awarded": xp}
-                except Exception:
-                    return {"success": True, "ride_id": manual_ride.id}
-            
-            return {"success": True, "ride_id": manual_ride.id}
-            
+                result["xp_awarded"] = award_ride(user_id, ride.duration_minutes, session)
+                if not result["xp_awarded"]:
+                    raise ValueError("Account not found")
+            session.commit()
+            return result
     except Exception as e:
         if debug_mode:
-            return {"success": False, "error": f"Failed to log manual ride: {str(e)}"}
+            return {"success": False, "error": f"Failed to log manual ride: {e}"}
         return {"success": False, "error": "Failed to log manual ride. Please try again."}
 
-@app.get("/rides/manual/{user_id}")
-async def get_manual_rides(user_id: str, limit: int = 10, request: Request = None):
+
+@app.get("/rides/manual/{user_id}", dependencies=[Depends(require_own_travel_data)])
+async def get_manual_rides(user_id: str, limit: int = 10):
     """Get manual ride history for a user."""
-    headers = request.headers if request else {}
-    auth = str(headers.get("Authorization", ""))
-    
-    if not is_token_valid(auth.replace("Bearer ", "")):
-        return {"error": "Unauthorized"}
-    
     try:
-        # Check user access
-        from auth.accountManagment import decode_access_token
-        payload = decode_access_token(auth.replace("Bearer ", ""))
-        if not payload:
-            return {"error": "Invalid token"}
-        
-        # Extract user_id from 'sub' field (format: "user_id" + "a")
-        sub = payload.get("sub")
-        if not sub or not sub.endswith("a"):
-            return {"error": "Invalid token format"}
-        
-        request_user_id = int(sub[:-1])  # Remove the 'a' suffix
-        
-        # Only allow users to access their own data or admin access
-        if str(request_user_id) != user_id:
-            return {"error": "Access denied"}
-        
         # Limit the number of results
         limit = min(max(1, limit), 50)
         
@@ -1090,28 +899,9 @@ async def get_manual_rides(user_id: str, limit: int = 10, request: Request = Non
         return {"error": "Failed to retrieve manual rides"}
 
 @app.delete("/rides/manual/{ride_id}")
-async def delete_manual_ride(ride_id: int, request: Request):
+async def delete_manual_ride(ride_id: int, user_id: int = Depends(current_user_id)):
     """Delete a manual ride entry."""
-    headers = request.headers
-    auth = str(headers.get("Authorization", ""))
-    
-    if not is_token_valid(auth.replace("Bearer ", "")):
-        return {"success": False, "error": "Unauthorized"}
-    
     try:
-        # Validate token and extract user_id
-        from auth.accountManagment import decode_access_token
-        payload = decode_access_token(auth.replace("Bearer ", ""))
-        if not payload:
-            return {"success": False, "error": "Invalid token"}
-        
-        # Extract user_id from 'sub' field (format: "user_id" + "a")
-        sub = payload.get("sub")
-        if not sub or not sub.endswith("a"):
-            return {"success": False, "error": "Invalid token format"}
-        
-        user_id = int(sub[:-1])  # Remove the 'a' suffix
-        
         with get_session() as session:
             # Find the ride and verify ownership
             statement = select(ManualRide).where(
@@ -1134,28 +924,9 @@ async def delete_manual_ride(ride_id: int, request: Request):
         return {"success": False, "error": "Failed to delete manual ride. Please try again."}
 
 @app.put("/rides/manual/{ride_id}")
-async def update_manual_ride(ride_id: int, ride: ManualRideLog, request: Request):
+async def update_manual_ride(ride_id: int, ride: ManualRideLog, user_id: int = Depends(current_user_id)):
     """Update a manual ride entry."""
-    headers = request.headers
-    auth = str(headers.get("Authorization", ""))
-    
-    if not is_token_valid(auth.replace("Bearer ", "")):
-        return {"success": False, "error": "Unauthorized"}
-    
     try:
-        # Validate token and extract user_id
-        from auth.accountManagment import decode_access_token
-        payload = decode_access_token(auth.replace("Bearer ", ""))
-        if not payload:
-            return {"success": False, "error": "Invalid token"}
-        
-        # Extract user_id from 'sub' field (format: "user_id" + "a")
-        sub = payload.get("sub")
-        if not sub or not sub.endswith("a"):
-            return {"success": False, "error": "Invalid token format"}
-        
-        user_id = int(sub[:-1])  # Remove the 'a' suffix
-        
         with get_session() as session:
             # Find the ride and verify ownership
             statement = select(ManualRide).where(
