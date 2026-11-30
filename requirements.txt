@@ -1,6 +1,6 @@
 bcrypt==5.0.0
 fastapi==0.165.0
-pillow==12.3.0
+pillow==13.0.0
 pydantic[email]==2.14.4
 pyotp==2.12.2
 python-jose[cryptography]==3.5.0
