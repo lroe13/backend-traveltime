@@ -1,6 +1,6 @@
 # TravelTime API
 
-TravelTime rewards riders for time spent on public transport. The FastAPI backend accepts GPS observations, matches them against cached transit routes, and turns completed rides into trip history and points. The [Expo app](https://github.com/lucasroeder13/travletime) includes an interactive demo with sample trips.
+TravelTime rewards riders for time spent on public transport. The FastAPI backend accepts GPS observations, matches them against cached transit routes, and turns completed rides into trip history and points. The [Expo app](https://github.com/lroe13/travletime) includes an interactive demo with sample trips.
 
 ## Run locally
 
